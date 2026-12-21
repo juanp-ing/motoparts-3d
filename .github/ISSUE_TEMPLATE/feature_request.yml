@@ -1,0 +1,19 @@
+name: Nueva Funcionalidad / Mejora
+description: Proponer una mejora funcional, de usabilidad en mostrador o de visualización 3D
+title: "[Feat]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Necesidad en el local / Contexto
+      description: ¿Qué tarea del mostrador o de la gestión del catálogo busca agilizar esta mejora?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Propuesta técnica o funcional
+      description: Describe cómo debería comportarse la funcionalidad.
+    validations:
+      required: true

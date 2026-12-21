@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Documentación de Arquitectura
+    url: https://github.com/juanp-ing/motoparts-3d/tree/main/docs/superpowers/specs
+    about: Consulta las especificaciones técnicas aprobadas antes de abrir una propuesta.

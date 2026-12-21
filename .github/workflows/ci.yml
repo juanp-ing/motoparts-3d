@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-check:
+    name: rust-check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Skip Rust build on docs-only bootstrap
+        id: check_cargo
+        run: |
+          if [ -f Cargo.toml ]; then
+            echo "has_cargo=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_cargo=false" >> "$GITHUB_OUTPUT"
+            echo "Cargo.toml aún no está presente; validación documental completada."
+          fi
+
+      - name: Install Linux GUI system headers
+        if: steps.check_cargo.outputs.has_cargo == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev libgtk-3-dev
+
+      - name: Install Rust stable toolchain
+        if: steps.check_cargo.outputs.has_cargo == 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Rust Cargo cache
+        if: steps.check_cargo.outputs.has_cargo == 'true'
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        if: steps.check_cargo.outputs.has_cargo == 'true'
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy lints
+        if: steps.check_cargo.outputs.has_cargo == 'true'
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run test suite
+        if: steps.check_cargo.outputs.has_cargo == 'true'
+        run: cargo test --all-targets
+
+  windows-build:
+    name: windows-build
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check Cargo.toml presence
+        id: check_cargo
+        shell: bash
+        run: |
+          if [ -f Cargo.toml ]; then
+            echo "has_cargo=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_cargo=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Rust stable toolchain
+        if: steps.check_cargo.outputs.has_cargo == 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust Cargo cache
+        if: steps.check_cargo.outputs.has_cargo == 'true'
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build native Windows .exe (release)
+        if: steps.check_cargo.outputs.has_cargo == 'true'
+        run: cargo build --release
+
+      - name: Upload Windows .exe artifact
+        if: steps.check_cargo.outputs.has_cargo == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: motoparts-3d-windows-x64
+          path: target/release/motoparts-3d.exe

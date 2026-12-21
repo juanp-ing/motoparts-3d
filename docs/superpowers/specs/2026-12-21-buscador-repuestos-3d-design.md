@@ -1,8 +1,8 @@
 # Diseño: Buscador 3D de Repuestos de Motos (Fase 1)
 
 **Fecha:** 2026-12-21  
-**Estado:** Borrador para revisión y aprobación  
-**Licencia:** Propietaria / Privada (desarrollo para cliente)
+**Estado:** Aprobado  
+**Licencia:** Propietaria / Todos los derechos reservados (repositorio público de portafolio)
 
 ---
 

@@ -1,0 +1,29 @@
+name: Reporte de Error (Bug)
+description: Registrar un fallo funcional, visual 3D o de rendimiento en equipos de bajos recursos
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: Descripción del problema
+      description: ¿Qué ocurrió y qué comportamiento se esperaba?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Pasos para reproducir
+      placeholder: |
+        1. Abrir la aplicación...
+        2. Cargar el archivo .glb / buscar...
+        3. Observar el error...
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Entorno (SO / GPU / RAM)
+      placeholder: "Ej: Windows 10 64-bit, Intel HD Graphics 4000, 4 GB RAM"
+    validations:
+      required: false
