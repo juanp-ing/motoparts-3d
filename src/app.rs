@@ -14,7 +14,7 @@ use crate::gltf_loader::{load_glb_file, LoadedScene};
 use crate::picking::{drawer_slide_offset, pick_node, OrbitCamera, Ray};
 use crate::renderer3d::{build_placeholder_part_scene, GlViewport, ViewportRenderParams};
 use crate::search::{search_parts, MatchTier, SearchHit};
-use crate::storage::DataDir;
+use crate::storage::{validate_glb_bytes, DataDir};
 
 const ANIM_DURATION_SECS: f32 = 0.35;
 
@@ -84,6 +84,7 @@ pub struct AppState {
     pub editing_quick_price: bool,
     pub quick_price_buffer: String,
     pub quick_price_error: Option<String>,
+    pub pending_delete_for: Option<i64>,
 
     pub status_banner: Option<(String, bool)>,
 
@@ -134,6 +135,7 @@ impl AppState {
             editing_quick_price: false,
             quick_price_buffer: String::new(),
             quick_price_error: None,
+            pending_delete_for: None,
             status_banner: None,
             shop_scene: None,
             shop_generation: 0,
@@ -151,15 +153,17 @@ impl AppState {
             slide_progress: 0.0,
         };
 
-        state.reload_shop_scene_from_disk();
+        if let Err(err) = state.reload_shop_scene_from_disk() {
+            state.status_banner = Some((err, true));
+        }
         state.reload_catalog(true)?;
         Ok(state)
     }
 
-    pub fn reload_shop_scene_from_disk(&mut self) {
+    pub fn reload_shop_scene_from_disk(&mut self) -> Result<(), String> {
         let path = self.data_dir.shop_glb_path();
         if !path.exists() {
-            return;
+            return Ok(());
         }
         match load_glb_file(&path) {
             Ok(scene) => {
@@ -175,10 +179,12 @@ impl AppState {
                 self.shop_camera.frame_aabb(scene.bounds);
                 self.shop_scene = Some(Arc::new(scene));
                 self.shop_generation = self.shop_generation.wrapping_add(1);
+                Ok(())
             }
             Err(err) => {
-                self.status_banner =
-                    Some((format!("Error cargando maqueta del local: {err}"), true));
+                let msg = format!("Error cargando maqueta del local: {err}");
+                self.status_banner = Some((msg.clone(), true));
+                Err(msg)
             }
         }
     }
@@ -216,6 +222,7 @@ impl AppState {
         self.selected_part_id = part_id;
         self.editing_quick_price = false;
         self.quick_price_error = None;
+        self.pending_delete_for = None;
         self.reload_selected_part_model();
         self.trigger_drawer_highlight();
     }
@@ -248,12 +255,20 @@ impl AppState {
 
         if let Some(rel) = rel_path {
             let full = self.data_dir.resolve_rel_path(&rel);
-            if let Ok(scene) = load_glb_file(&full) {
-                self.part_camera.frame_aabb(scene.bounds);
-                self.part_scene = Arc::new(scene);
-                self.part_generation = self.part_generation.wrapping_add(1);
-                self.part_has_custom_model = true;
-                return;
+            match load_glb_file(&full) {
+                Ok(scene) => {
+                    self.part_camera.frame_aabb(scene.bounds);
+                    self.part_scene = Arc::new(scene);
+                    self.part_generation = self.part_generation.wrapping_add(1);
+                    self.part_has_custom_model = true;
+                    return;
+                }
+                Err(err) => {
+                    self.status_banner = Some((
+                        format!("No se pudo cargar el modelo 3D del repuesto: {err}"),
+                        true,
+                    ));
+                }
             }
         }
 
@@ -262,6 +277,18 @@ impl AppState {
         self.part_scene = Arc::new(placeholder);
         self.part_generation = self.part_generation.wrapping_add(1);
         self.part_has_custom_model = false;
+    }
+
+    pub fn arm_delete_selected(&mut self) {
+        self.pending_delete_for = self.selected_part_id;
+    }
+
+    pub fn is_delete_armed_for_selected(&self) -> bool {
+        self.selected_part_id.is_some() && self.pending_delete_for == self.selected_part_id
+    }
+
+    pub fn disarm_delete(&mut self) {
+        self.pending_delete_for = None;
     }
 
     pub fn begin_quick_price_edit(&mut self) {
@@ -298,6 +325,15 @@ impl AppState {
 
     /// Inicia la transición suave (~350 ms) que enfoca la cámara y desliza el cajón activo.
     pub fn trigger_drawer_highlight(&mut self) {
+        let target = self
+            .selected_part()
+            .and_then(|p| p.drawer_node.as_deref())
+            .map(ToString::to_string);
+        self.trigger_drawer_highlight_for(target.as_deref());
+    }
+
+    /// Inicia la transición suave (~350 ms) enfocando el cajón indicado (o el del repuesto activo).
+    pub fn trigger_drawer_highlight_for(&mut self, target_node: Option<&str>) {
         self.anim_elapsed = 0.0;
         self.slide_progress = 0.0;
         self.anim_start_target = self.shop_camera.target;
@@ -306,14 +342,9 @@ impl AppState {
         let mut goal_target = self.shop_camera.target;
         let mut goal_dist = self.shop_camera.distance;
 
-        if let (Some(shop), Some(node_name)) = (
-            self.shop_scene.as_ref(),
-            self.selected_part().and_then(|p| p.drawer_node.as_deref()),
-        ) {
-            if let Some(node) = shop.nodes.iter().find(|n| n.node_name == node_name) {
-                let (t, d) = self
-                    .shop_camera
-                    .focus_drawer_target(node.world_aabb, shop.bounds);
+        if let (Some(shop), Some(node_name)) = (self.shop_scene.as_ref(), target_node) {
+            if let Some(bounds) = shop.node_bounds(node_name) {
+                let (t, d) = self.shop_camera.focus_drawer_target(bounds, shop.bounds);
                 goal_target = t;
                 goal_dist = d;
             }
@@ -378,11 +409,10 @@ impl AppState {
         if !drawer_cfg.is_present {
             return Vec::new();
         }
-        let Some(mesh) = shop.nodes.iter().find(|n| n.node_name == node_name) else {
+        let Some(bounds) = shop.node_bounds(node_name) else {
             return Vec::new();
         };
-        let offset =
-            drawer_slide_offset(mesh.world_aabb, drawer_cfg.slide_axis, self.slide_progress);
+        let offset = drawer_slide_offset(bounds, drawer_cfg.slide_axis, self.slide_progress);
         if offset.length_squared() < 1e-8 {
             Vec::new()
         } else {
@@ -394,7 +424,7 @@ impl AppState {
         self.data_dir
             .import_shop_glb(src)
             .map_err(|e| e.to_string())?;
-        self.reload_shop_scene_from_disk();
+        self.reload_shop_scene_from_disk()?;
         self.reload_catalog(false)?;
         self.trigger_drawer_highlight();
         self.status_banner = Some(("Maqueta del local actualizada correctamente".into(), false));
@@ -432,6 +462,18 @@ impl AppState {
 
     pub fn save_part_form(&mut self, form: &PartForm) -> Result<i64, String> {
         let price = parse_price_input(&form.price_text).map_err(|e| e.to_string())?;
+
+        // Validamos el archivo .glb pendiente ANTES de escribir en SQLite para no dejar
+        // registros huérfanos ni crear duplicados si el usuario reintenta guardar.
+        let pending_glb_bytes = if let Some(src_glb) = &form.pending_glb_path {
+            let bytes = std::fs::read(src_glb)
+                .map_err(|e| format!("No se pudo leer el archivo .glb: {e}"))?;
+            validate_glb_bytes(&bytes).map_err(|e| e.to_string())?;
+            Some(bytes)
+        } else {
+            None
+        };
+
         let compatibles: Vec<String> = form
             .compatible_motos_text
             .split(',')
@@ -459,10 +501,10 @@ impl AppState {
             None => self.db.insert_part(draft).map_err(|e| e.to_string())?,
         };
 
-        if let Some(src_glb) = &form.pending_glb_path {
+        if let Some(bytes) = pending_glb_bytes {
             let rel = self
                 .data_dir
-                .import_part_glb(saved.id, &saved.name, src_glb)
+                .write_part_glb_bytes(saved.id, &saved.name, &bytes)
                 .map_err(|e| e.to_string())?;
             self.db
                 .update_part(
@@ -482,6 +524,7 @@ impl AppState {
 
         self.reload_catalog(false)?;
         self.selected_part_id = Some(saved.id);
+        self.pending_delete_for = None;
         self.reload_selected_part_model();
         self.trigger_drawer_highlight();
         self.status_banner = Some((format!("Repuesto \"{}\" guardado", saved.name), false));
@@ -494,6 +537,7 @@ impl AppState {
         };
         self.db.delete_part(part.id).map_err(|e| e.to_string())?;
         self.selected_part_id = None;
+        self.pending_delete_for = None;
         self.reload_catalog(true)?;
         self.status_banner = Some((format!("Repuesto \"{}\" eliminado", part.name), false));
         Ok(())
@@ -508,7 +552,6 @@ pub struct MotoPartsApp {
     part_form: Option<PartForm>,
     show_local_config: bool,
     selected_config_node: Option<String>,
-    pending_delete_confirm: bool,
     focus_search_requested: bool,
 }
 
@@ -530,7 +573,6 @@ impl MotoPartsApp {
             part_form: None,
             show_local_config: false,
             selected_config_node: None,
-            pending_delete_confirm: false,
             focus_search_requested: true,
         };
         app.sync_viewport_scenes();
@@ -769,110 +811,118 @@ impl MotoPartsApp {
     }
 
     fn render_main_detail(&mut self, ui: &mut egui::Ui) {
-        let Some(part) = self.state.selected_part().cloned() else {
-            ui.centered_and_justified(|ui| {
-                ui.label(
-                    RichText::new(
-                        "Selecciona o crea un repuesto para ver su ficha y ubicación 3D.",
-                    )
-                    .size(16.0)
-                    .weak(),
-                );
-            });
-            return;
-        };
+        let selected = self.state.selected_part().cloned();
 
-        // Cabecera con precio grande editable al vuelo.
-        egui::Frame::new()
-            .fill(Color32::from_rgb(28, 33, 40))
-            .corner_radius(8.0)
-            .inner_margin(egui::Margin::symmetric(14, 10))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new(part.name.to_uppercase()).size(19.0).strong());
-                        let mut meta = Vec::new();
-                        if !part.brand_ref.is_empty() {
-                            meta.push(format!("Ref: {}", part.brand_ref));
-                        }
-                        meta.push(format!("Original: {}", part.original_moto));
-                        ui.label(RichText::new(meta.join("  |  ")).size(13.5));
+        if let Some(ref part) = selected {
+            // Cabecera con precio grande editable al vuelo.
+            egui::Frame::new()
+                .fill(Color32::from_rgb(28, 33, 40))
+                .corner_radius(8.0)
+                .inner_margin(egui::Margin::symmetric(14, 10))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(part.name.to_uppercase()).size(19.0).strong());
+                            let mut meta = Vec::new();
+                            if !part.brand_ref.is_empty() {
+                                meta.push(format!("Ref: {}", part.brand_ref));
+                            }
+                            meta.push(format!("Original: {}", part.original_moto));
+                            ui.label(RichText::new(meta.join("  |  ")).size(13.5));
 
-                        if !part.compatible_motos.is_empty() {
-                            ui.label(
-                                RichText::new(format!(
-                                    "También sirve a: {}",
-                                    part.compatible_motos.join(", ")
-                                ))
-                                .color(Color32::from_rgb(186, 230, 253))
-                                .size(13.0),
-                            );
-                        }
+                            if !part.compatible_motos.is_empty() {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "También sirve a: {}",
+                                        part.compatible_motos.join(", ")
+                                    ))
+                                    .color(Color32::from_rgb(186, 230, 253))
+                                    .size(13.0),
+                                );
+                            }
+                        });
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if self.state.editing_quick_price {
+                                if ui.button("Guardar").clicked() {
+                                    let _ = self.state.commit_quick_price_edit();
+                                }
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(&mut self.state.quick_price_buffer)
+                                        .desired_width(120.0)
+                                        .font(egui::FontId::proportional(20.0)),
+                                );
+                                if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                                    let _ = self.state.commit_quick_price_edit();
+                                }
+                                if let Some(err) = &self.state.quick_price_error {
+                                    ui.label(RichText::new(err).color(Color32::LIGHT_RED).small());
+                                }
+                            } else {
+                                if ui
+                                    .button(RichText::new("✎").size(16.0))
+                                    .on_hover_text("Editar precio rápido")
+                                    .clicked()
+                                {
+                                    self.state.begin_quick_price_edit();
+                                }
+                                ui.label(
+                                    RichText::new(format_price(part.price))
+                                        .size(26.0)
+                                        .strong()
+                                        .color(Color32::from_rgb(74, 222, 128)),
+                                );
+                            }
+                        });
                     });
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if self.state.editing_quick_price {
-                            if ui.button("Guardar").clicked() {
-                                let _ = self.state.commit_quick_price_edit();
-                            }
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(&mut self.state.quick_price_buffer)
-                                    .desired_width(120.0)
-                                    .font(egui::FontId::proportional(20.0)),
-                            );
-                            if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                                let _ = self.state.commit_quick_price_edit();
-                            }
-                            if let Some(err) = &self.state.quick_price_error {
-                                ui.label(RichText::new(err).color(Color32::LIGHT_RED).small());
-                            }
-                        } else {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Editar repuesto").clicked() {
+                            self.part_form = Some(PartForm::from_part(part));
+                            self.show_local_config = false;
+                        }
+                        if self.state.is_delete_armed_for_selected() {
                             if ui
-                                .button(RichText::new("✎").size(16.0))
-                                .on_hover_text("Editar precio rápido")
+                                .button(
+                                    RichText::new("Confirmar eliminar").color(Color32::LIGHT_RED),
+                                )
                                 .clicked()
                             {
-                                self.state.begin_quick_price_edit();
+                                let _ = self.state.delete_selected_part();
+                                self.sync_viewport_scenes();
                             }
-                            ui.label(
-                                RichText::new(format_price(part.price))
-                                    .size(26.0)
-                                    .strong()
-                                    .color(Color32::from_rgb(74, 222, 128)),
-                            );
+                            if ui.button("Cancelar").clicked() {
+                                self.state.disarm_delete();
+                            }
+                        } else if ui.button("Eliminar").clicked() {
+                            self.state.arm_delete_selected();
                         }
                     });
                 });
 
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Editar repuesto").clicked() {
-                        self.part_form = Some(PartForm::from_part(&part));
-                        self.show_local_config = false;
-                    }
-                    if self.pending_delete_confirm {
-                        if ui
-                            .button(RichText::new("Confirmar eliminar").color(Color32::LIGHT_RED))
-                            .clicked()
-                        {
-                            let _ = self.state.delete_selected_part();
-                            self.pending_delete_confirm = false;
-                            self.sync_viewport_scenes();
-                        }
-                        if ui.button("Cancelar").clicked() {
-                            self.pending_delete_confirm = false;
-                        }
-                    } else if ui.button("Eliminar").clicked() {
-                        self.pending_delete_confirm = true;
-                    }
+            ui.add_space(10.0);
+        } else {
+            egui::Frame::new()
+                .fill(Color32::from_rgb(28, 33, 40))
+                .corner_radius(8.0)
+                .inner_margin(egui::Margin::symmetric(14, 10))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(
+                            "Sin repuesto seleccionado. La maqueta 3D sigue disponible para configurar o elegir cajones.",
+                        )
+                        .size(14.0)
+                        .weak(),
+                    );
                 });
-            });
-
-        ui.add_space(10.0);
+            ui.add_space(10.0);
+        }
 
         // Doble visor 3D lado a lado: Pieza a la izquierda, Maqueta del local a la derecha.
         let avail_h = (ui.available_height() - 10.0).max(260.0);
         let col_w = ((ui.available_width() - 12.0) * 0.5).max(200.0);
+        let part_drawer = selected.as_ref().and_then(|p| p.drawer_node.as_deref());
 
         ui.horizontal(|ui| {
             // --- Visor de Pieza 3D ---
@@ -880,188 +930,210 @@ impl MotoPartsApp {
                 Vec2::new(col_w, avail_h),
                 egui::Layout::top_down(egui::Align::LEFT),
                 |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("PIEZA EN 3D (.glb)").strong().small());
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("Centrar vista").clicked() {
-                                self.state.frame_part_full();
-                            }
-                            if ui.small_button("Cargar .glb").clicked() {
-                                if let Some(file) = rfd::FileDialog::new()
-                                    .add_filter("Modelo 3D glTF", &["glb"])
-                                    .pick_file()
-                                {
-                                    if let Err(err) = self.state.attach_glb_to_selected_part(&file)
-                                    {
-                                        self.state.status_banner = Some((err, true));
-                                    } else {
-                                        self.sync_viewport_scenes();
+                    if selected.is_some() {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("PIEZA EN 3D (.glb)").strong().small());
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.small_button("Centrar vista").clicked() {
+                                        self.state.frame_part_full();
                                     }
-                                }
-                            }
+                                    if ui.small_button("Cargar .glb").clicked() {
+                                        if let Some(file) = rfd::FileDialog::new()
+                                            .add_filter("Modelo 3D glTF", &["glb"])
+                                            .pick_file()
+                                        {
+                                            if let Err(err) =
+                                                self.state.attach_glb_to_selected_part(&file)
+                                            {
+                                                self.state.status_banner = Some((err, true));
+                                            } else {
+                                                self.sync_viewport_scenes();
+                                            }
+                                        }
+                                    }
+                                },
+                            );
                         });
-                    });
 
-                    let view_size = Vec2::new(
-                        ui.available_width(),
-                        (ui.available_height() - 24.0).max(180.0),
-                    );
-                    let (rect, resp) = ui.allocate_exact_size(view_size, Sense::drag());
-                    handle_orbit_drag(&resp, &mut self.state.part_camera, ui);
-
-                    let aspect = rect.width() / rect.height().max(1.0);
-                    let params = ViewportRenderParams {
-                        scene_generation: self.state.part_generation,
-                        view_proj: self.state.part_camera.view_proj(aspect),
-                        highlighted_node: None,
-                        highlight_strength: 0.0,
-                        node_offsets: Vec::new(),
-                        clear_color: [0.10, 0.12, 0.15, 1.0],
-                        dim_non_highlighted: false,
-                        ..ViewportRenderParams::default()
-                    };
-                    ui.painter().add(GlViewport::paint_callback(
-                        Arc::clone(&self.part_viewport),
-                        rect,
-                        params,
-                    ));
-
-                    if !self.state.part_has_custom_model {
-                        let msg = "Sin modelo 3D (.glb) cargado — usa \"Cargar .glb\"";
-                        ui.painter().text(
-                            rect.center_bottom() - Vec2::new(0.0, 20.0),
-                            egui::Align2::CENTER_CENTER,
-                            msg,
-                            egui::FontId::proportional(13.0),
-                            Color32::from_rgb(251, 191, 36),
+                        let view_size = Vec2::new(
+                            ui.available_width(),
+                            (ui.available_height() - 24.0).max(180.0),
                         );
+                        let (rect, resp) = ui.allocate_exact_size(view_size, Sense::drag());
+                        handle_orbit_drag(&resp, &mut self.state.part_camera, ui);
+
+                        let aspect = rect.width() / rect.height().max(1.0);
+                        let params = ViewportRenderParams {
+                            scene_generation: self.state.part_generation,
+                            view_proj: self.state.part_camera.view_proj(aspect),
+                            highlighted_node: None,
+                            highlight_strength: 0.0,
+                            node_offsets: Vec::new(),
+                            clear_color: [0.10, 0.12, 0.15, 1.0],
+                            dim_non_highlighted: false,
+                            ..ViewportRenderParams::default()
+                        };
+                        ui.painter().add(GlViewport::paint_callback(
+                            Arc::clone(&self.part_viewport),
+                            rect,
+                            params,
+                        ));
+
+                        if !self.state.part_has_custom_model {
+                            let msg = "Sin modelo 3D (.glb) cargado — usa \"Cargar .glb\"";
+                            ui.painter().text(
+                                rect.center_bottom() - Vec2::new(0.0, 20.0),
+                                egui::Align2::CENTER_CENTER,
+                                msg,
+                                egui::FontId::proportional(13.0),
+                                Color32::from_rgb(251, 191, 36),
+                            );
+                        }
+                        ui.label(
+                            RichText::new("Arrastra para rotar · Rueda para zoom")
+                                .weak()
+                                .small(),
+                        );
+                    } else {
+                        ui.centered_and_justified(|ui| {
+                            ui.label(
+                                RichText::new("Selecciona o crea un repuesto con \"+ Nuevo\".")
+                                    .size(15.0)
+                                    .weak(),
+                            );
+                        });
                     }
-                    ui.label(
-                        RichText::new("Arrastra para rotar · Rueda para zoom")
-                            .weak()
-                            .small(),
-                    );
                 },
             );
 
             ui.add_space(12.0);
 
-            // --- Visor de Maqueta del Local 3D ---
-            ui.allocate_ui_with_layout(
-                Vec2::new(col_w, avail_h),
-                egui::Layout::top_down(egui::Align::LEFT),
-                |ui| {
-                    let picking_for_form = self
-                        .part_form
-                        .as_ref()
-                        .is_some_and(|f| f.picking_drawer_in_3d);
-                    let picking_for_local = self.show_local_config;
+            // --- Visor de Maqueta del Local 3D (siempre visible para configurar o asignar) ---
+            self.render_shop_viewport_column(ui, col_w, avail_h, part_drawer);
+        });
+    }
 
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("MAQUETA DEL LOCAL (.glb)").strong().small());
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("Centrar local").clicked() {
-                                self.state.frame_shop_full();
-                            }
-                        });
+    fn render_shop_viewport_column(
+        &mut self,
+        ui: &mut egui::Ui,
+        col_w: f32,
+        avail_h: f32,
+        part_drawer: Option<&str>,
+    ) {
+        ui.allocate_ui_with_layout(
+            Vec2::new(col_w, avail_h),
+            egui::Layout::top_down(egui::Align::LEFT),
+            |ui| {
+                let picking_for_form = self
+                    .part_form
+                    .as_ref()
+                    .is_some_and(|f| f.picking_drawer_in_3d);
+                let picking_for_local = self.show_local_config;
+
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("MAQUETA DEL LOCAL (.glb)").strong().small());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Centrar local").clicked() {
+                            self.state.frame_shop_full();
+                        }
                     });
+                });
 
-                    let view_size = Vec2::new(
-                        ui.available_width(),
-                        (ui.available_height() - 24.0).max(180.0),
-                    );
-                    let (rect, resp) = ui.allocate_exact_size(view_size, Sense::click_and_drag());
-                    handle_orbit_drag(&resp, &mut self.state.shop_camera, ui);
+                let view_size = Vec2::new(
+                    ui.available_width(),
+                    (ui.available_height() - 24.0).max(180.0),
+                );
+                let (rect, resp) = ui.allocate_exact_size(view_size, Sense::click_and_drag());
+                handle_orbit_drag(&resp, &mut self.state.shop_camera, ui);
 
-                    let mut active_highlight: Option<String> = if self.show_local_config {
-                        self.selected_config_node.clone()
-                    } else if let Some(form) = &self.part_form {
-                        form.drawer_node.clone()
-                    } else {
-                        part.drawer_node.clone()
-                    };
+                let mut active_highlight: Option<String> = if self.show_local_config {
+                    self.selected_config_node.clone()
+                } else if let Some(form) = &self.part_form {
+                    form.drawer_node.clone()
+                } else {
+                    part_drawer.map(ToString::to_string)
+                };
 
-                    let offsets = self.state.current_shop_offsets(active_highlight.as_deref());
+                let offsets = self.state.current_shop_offsets(active_highlight.as_deref());
 
-                    if resp.clicked() && (picking_for_form || picking_for_local) {
-                        if let (Some(pos), Some(shop)) =
-                            (resp.interact_pointer_pos(), self.state.shop_scene.as_ref())
-                        {
-                            let local_px = glam::Vec2::new(pos.x - rect.left(), pos.y - rect.top());
-                            let vp_size = glam::Vec2::new(rect.width(), rect.height());
-                            let ray: Ray = self.state.shop_camera.screen_ray(local_px, vp_size);
-                            let offset_map: HashMap<String, Vec3> =
-                                offsets.iter().cloned().collect();
+                if resp.clicked() && (picking_for_form || picking_for_local) {
+                    if let (Some(pos), Some(shop)) =
+                        (resp.interact_pointer_pos(), self.state.shop_scene.as_ref())
+                    {
+                        let local_px = glam::Vec2::new(pos.x - rect.left(), pos.y - rect.top());
+                        let vp_size = glam::Vec2::new(rect.width(), rect.height());
+                        let ray: Ray = self.state.shop_camera.screen_ray(local_px, vp_size);
+                        let offset_map: HashMap<String, Vec3> = offsets.iter().cloned().collect();
 
-                            let picked = if picking_for_local {
-                                pick_node(shop, ray, &offset_map, |_| true)
-                            } else {
-                                pick_node(shop, ray, &offset_map, |node_name| {
-                                    self.state
-                                        .drawer_by_node(node_name)
-                                        .is_some_and(|d| d.is_enabled && d.is_present)
-                                })
-                            };
+                        let picked = if picking_for_local {
+                            pick_node(shop, ray, &offset_map, |_| true)
+                        } else {
+                            pick_node(shop, ray, &offset_map, |node_name| {
+                                self.state
+                                    .drawer_by_node(node_name)
+                                    .is_some_and(|d| d.is_enabled && d.is_present)
+                            })
+                        };
 
-                            if let Some(node_name) = picked {
-                                active_highlight = Some(node_name.clone());
-                                if picking_for_local {
-                                    self.selected_config_node = Some(node_name);
-                                } else if let Some(form) = self.part_form.as_mut() {
-                                    form.drawer_node = Some(node_name);
-                                    form.picking_drawer_in_3d = false;
-                                }
+                        if let Some(node_name) = picked {
+                            active_highlight = Some(node_name.clone());
+                            if picking_for_local {
+                                self.selected_config_node = Some(node_name.clone());
+                            } else if let Some(form) = self.part_form.as_mut() {
+                                form.drawer_node = Some(node_name.clone());
+                                form.picking_drawer_in_3d = false;
                             }
+                            self.state.trigger_drawer_highlight_for(Some(&node_name));
                         }
                     }
+                }
 
-                    let aspect = rect.width() / rect.height().max(1.0);
-                    let params = ViewportRenderParams {
-                        scene_generation: self.state.shop_generation,
-                        view_proj: self.state.shop_camera.view_proj(aspect),
-                        highlight_color: [0.98, 0.72, 0.14],
-                        highlight_strength: if active_highlight.is_some() { 1.0 } else { 0.0 },
-                        dim_non_highlighted: active_highlight.is_some(),
-                        highlighted_node: active_highlight,
-                        node_offsets: offsets,
-                        clear_color: [0.09, 0.11, 0.14, 1.0],
-                    };
-                    ui.painter().add(GlViewport::paint_callback(
-                        Arc::clone(&self.shop_viewport),
-                        rect,
-                        params,
-                    ));
+                let aspect = rect.width() / rect.height().max(1.0);
+                let params = ViewportRenderParams {
+                    scene_generation: self.state.shop_generation,
+                    view_proj: self.state.shop_camera.view_proj(aspect),
+                    highlight_color: [0.98, 0.72, 0.14],
+                    highlight_strength: if active_highlight.is_some() { 1.0 } else { 0.0 },
+                    dim_non_highlighted: active_highlight.is_some(),
+                    highlighted_node: active_highlight.clone(),
+                    node_offsets: offsets,
+                    clear_color: [0.09, 0.11, 0.14, 1.0],
+                };
+                ui.painter().add(GlViewport::paint_callback(
+                    Arc::clone(&self.shop_viewport),
+                    rect,
+                    params,
+                ));
 
-                    // Etiqueta del cajón asignado (o advertencia si desapareció al reimportar Blender).
-                    match part.drawer_node.as_deref() {
-                        Some(node) => match self.state.drawer_by_node(node) {
-                            Some(cfg) if cfg.is_present => {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "Cajón: {} ({})",
-                                        cfg.display_label, cfg.node_name
-                                    ))
-                                    .color(Color32::from_rgb(251, 191, 36))
-                                    .strong(),
-                                );
-                            }
-                            _ => {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "⚠ Cajón pendiente de reasignar ({node})"
-                                    ))
+                // Etiqueta del cajón mostrado (o advertencia si desapareció al reimportar Blender).
+                match active_highlight.as_deref() {
+                    Some(node) => match self.state.drawer_by_node(node) {
+                        Some(cfg) if cfg.is_present => {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Cajón: {} ({})",
+                                    cfg.display_label, cfg.node_name
+                                ))
+                                .color(Color32::from_rgb(251, 191, 36))
+                                .strong(),
+                            );
+                        }
+                        _ => {
+                            ui.label(
+                                RichText::new(format!("⚠ Cajón pendiente de reasignar ({node})"))
                                     .color(Color32::from_rgb(248, 113, 113))
                                     .strong(),
-                                );
-                            }
-                        },
-                        None => {
-                            ui.label(RichText::new("Sin cajón asignado").weak());
+                            );
                         }
+                    },
+                    None => {
+                        ui.label(RichText::new("Sin cajón asignado").weak());
                     }
-                },
-            );
-        });
+                }
+            },
+        );
     }
 
     fn render_part_form_panel(&mut self, ctx: &egui::Context) {
@@ -1106,6 +1178,7 @@ impl MotoPartsApp {
                     .or_else(|| form.drawer_node.clone())
                     .unwrap_or_else(|| "Sin asignar".into());
 
+                let prev_drawer = form.drawer_node.clone();
                 egui::ComboBox::from_id_salt("drawer_picker_combo")
                     .selected_text(selected_label)
                     .width(ui.available_width())
@@ -1121,6 +1194,10 @@ impl MotoPartsApp {
                             }
                         }
                     });
+                if form.drawer_node != prev_drawer {
+                    self.state
+                        .trigger_drawer_highlight_for(form.drawer_node.as_deref());
+                }
 
                 let pick_btn_text = if form.picking_drawer_in_3d {
                     "Haz clic en un cajón del local 3D..."
@@ -1267,7 +1344,8 @@ impl MotoPartsApp {
                         if changed {
                             let _ = self.state.db.update_drawer_config(&cfg);
                             self.state.drawers = self.state.db.list_drawers().unwrap_or_default();
-                            self.state.trigger_drawer_highlight();
+                            self.state
+                                .trigger_drawer_highlight_for(Some(&cfg.node_name));
                         }
                         ui.separator();
                     }
@@ -1285,8 +1363,9 @@ impl MotoPartsApp {
                         };
                         let text = format!("{badge} {} ({})", drawer.display_label, drawer.node_name);
                         if ui.selectable_label(is_sel, text).clicked() {
-                            self.selected_config_node = Some(drawer.node_name);
-                            self.state.trigger_drawer_highlight();
+                            self.selected_config_node = Some(drawer.node_name.clone());
+                            self.state
+                                .trigger_drawer_highlight_for(Some(&drawer.node_name));
                         }
                     }
                 });
@@ -1395,5 +1474,71 @@ mod tests {
         state.quick_price_buffer = "-900".into();
         assert!(state.commit_quick_price_edit().is_err());
         assert_eq!(state.selected_part().unwrap().price, original);
+    }
+
+    #[test]
+    fn save_part_form_with_invalid_pending_glb_does_not_insert_duplicate_or_mutate_db() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = AppState::boot(tmp.path()).unwrap();
+        let count_before = state.parts.len();
+
+        let bad_glb = tmp.path().join("corrupt.glb");
+        std::fs::write(&bad_glb, b"not a glb").unwrap();
+
+        let mut form = PartForm::new_empty(Some("cajon_estante1_a1".into()));
+        form.name = "Filtro aire prueba".into();
+        form.price_text = "18000".into();
+        form.original_moto = "NKD 125".into();
+        form.pending_glb_path = Some(bad_glb);
+
+        assert!(state.save_part_form(&form).is_err());
+        assert_eq!(state.db.list_parts().unwrap().len(), count_before);
+        assert_eq!(state.parts.len(), count_before);
+    }
+
+    #[test]
+    fn trigger_drawer_highlight_targets_override_node_for_local_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = AppState::boot(tmp.path()).unwrap();
+        let shop = state.shop_scene.as_ref().unwrap().clone();
+        let target_node = shop
+            .nodes
+            .iter()
+            .find(|n| n.node_name == "cajon_estante2_a1")
+            .unwrap();
+        let expected_center = target_node.world_aabb.center();
+
+        state.trigger_drawer_highlight_for(Some("cajon_estante2_a1"));
+        while state.advance_animation(0.05) {}
+
+        assert!((state.shop_camera.target - expected_center).length() < 1e-3);
+    }
+
+    #[test]
+    fn switching_selected_part_disarms_pending_delete_confirmation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = AppState::boot(tmp.path()).unwrap();
+        let first_id = state.selected_part().unwrap().id;
+        state.arm_delete_selected();
+        assert!(state.is_delete_armed_for_selected());
+
+        let other_id = state.parts.iter().find(|p| p.id != first_id).unwrap().id;
+        state.select_part(Some(other_id));
+        assert!(!state.is_delete_armed_for_selected());
+    }
+
+    #[test]
+    fn shop_highlight_and_offsets_work_when_no_part_is_selected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = AppState::boot(tmp.path()).unwrap();
+        state.set_search_query("zzz_no_match");
+        assert!(state.selected_part().is_none());
+
+        state.trigger_drawer_highlight_for(Some("cajon_estante1_a1"));
+        while state.advance_animation(0.05) {}
+
+        assert!(!state
+            .current_shop_offsets(Some("cajon_estante1_a1"))
+            .is_empty());
     }
 }

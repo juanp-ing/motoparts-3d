@@ -136,8 +136,31 @@ pub struct LoadedScene {
 }
 
 impl LoadedScene {
+    /// Nombres únicos de nodos presentes en la escena preservando su orden de aparición.
     pub fn node_names(&self) -> Vec<String> {
-        self.nodes.iter().map(|n| n.node_name.clone()).collect()
+        let mut seen = std::collections::HashSet::new();
+        let mut names = Vec::new();
+        for node in &self.nodes {
+            if seen.insert(node.node_name.as_str()) {
+                names.push(node.node_name.clone());
+            }
+        }
+        names
+    }
+
+    /// Caja envolvente unida de todos los materiales/primitivas pertenecientes a `node_name`.
+    pub fn node_bounds(&self, node_name: &str) -> Option<Aabb> {
+        let mut combined = Aabb::empty();
+        for node in &self.nodes {
+            if node.node_name == node_name {
+                combined = combined.union(node.world_aabb);
+            }
+        }
+        if combined.is_valid() {
+            Some(combined)
+        } else {
+            None
+        }
     }
 }
 
@@ -146,8 +169,8 @@ pub fn load_glb_bytes(bytes: &[u8]) -> Result<LoadedScene, GltfError> {
     let (doc, buffers, images) = gltf::import_slice(bytes)?;
     let textures = images.into_iter().map(convert_gltf_image).collect();
 
-    let mut grouped: HashMap<String, SceneNodeMesh> = HashMap::new();
-    let mut node_order: Vec<String> = Vec::new();
+    let mut grouped: HashMap<(String, Option<usize>), SceneNodeMesh> = HashMap::new();
+    let mut group_order: Vec<(String, Option<usize>)> = Vec::new();
     let mut bounds = Aabb::empty();
 
     let default_scene = doc.default_scene().or_else(|| doc.scenes().next());
@@ -158,15 +181,15 @@ pub fn load_glb_bytes(bytes: &[u8]) -> Result<LoadedScene, GltfError> {
                 Mat4::IDENTITY,
                 &buffers,
                 &mut grouped,
-                &mut node_order,
+                &mut group_order,
                 &mut bounds,
             );
         }
     }
 
-    let nodes: Vec<SceneNodeMesh> = node_order
+    let nodes: Vec<SceneNodeMesh> = group_order
         .into_iter()
-        .filter_map(|name| grouped.remove(&name))
+        .filter_map(|key| grouped.remove(&key))
         .collect();
 
     if nodes.is_empty() {
@@ -271,8 +294,8 @@ fn traverse_node(
     node: &gltf::Node<'_>,
     parent_transform: Mat4,
     buffers: &[gltf::buffer::Data],
-    grouped: &mut HashMap<String, SceneNodeMesh>,
-    node_order: &mut Vec<String>,
+    grouped: &mut HashMap<(String, Option<usize>), SceneNodeMesh>,
+    group_order: &mut Vec<(String, Option<usize>)>,
     scene_bounds: &mut Aabb,
 ) {
     let local = Mat4::from_cols_array_2d(&node.transform().matrix());
@@ -366,21 +389,23 @@ fn traverse_node(
                 });
             }
 
-            // Si la primitiva venía sin normales válidas, calculamos normales planas.
-            let missing_normals = raw_normals.len() < raw_positions.len()
-                || prim_vertices
-                    .iter()
-                    .all(|v| Vec3::from(v.normal).length_squared() < 1e-6);
-            if missing_normals {
-                for tri in indices.as_chunks::<3>().0 {
-                    let i0 = tri[0] as usize;
-                    let i1 = tri[1] as usize;
-                    let i2 = tri[2] as usize;
-                    if let (Some(p0), Some(p1), Some(p2)) = (
-                        world_positions.get(i0),
-                        world_positions.get(i1),
-                        world_positions.get(i2),
-                    ) {
+            // Si la primitiva venía sin normales o algún vértice tiene normal degenerada,
+            // calculamos normales planas de respaldo para evitar `NaN` en el shader.
+            let missing_normals = raw_normals.len() < raw_positions.len();
+            for tri in indices.as_chunks::<3>().0 {
+                let i0 = tri[0] as usize;
+                let i1 = tri[1] as usize;
+                let i2 = tri[2] as usize;
+                if let (Some(p0), Some(p1), Some(p2)) = (
+                    world_positions.get(i0),
+                    world_positions.get(i1),
+                    world_positions.get(i2),
+                ) {
+                    let any_zero = missing_normals
+                        || [i0, i1, i2].iter().any(|&vi| {
+                            Vec3::from(prim_vertices[vi].normal).length_squared() < 1e-6
+                        });
+                    if any_zero {
                         let face_n = (*p1 - *p0).cross(*p2 - *p0).normalize_or_zero();
                         let fallback = if face_n.length_squared() > 1e-6 {
                             face_n
@@ -388,14 +413,20 @@ fn traverse_node(
                             Vec3::Y
                         };
                         for &vi in &[i0, i1, i2] {
-                            prim_vertices[vi].normal = fallback.to_array();
+                            if missing_normals
+                                || Vec3::from(prim_vertices[vi].normal).length_squared() < 1e-6
+                            {
+                                prim_vertices[vi].normal = fallback.to_array();
+                            }
                         }
                     }
                 }
             }
 
-            let entry = grouped.entry(node_name.clone()).or_insert_with(|| {
-                node_order.push(node_name.clone());
+            // Agrupamos por `(node_name, texture_index)` para no mezclar materiales con y sin textura.
+            let group_key = (node_name.clone(), texture_index);
+            let entry = grouped.entry(group_key.clone()).or_insert_with(|| {
+                group_order.push(group_key);
                 SceneNodeMesh {
                     node_name: node_name.clone(),
                     vertices: Vec::new(),
@@ -406,9 +437,6 @@ fn traverse_node(
                 }
             });
 
-            if entry.texture_index.is_none() && texture_index.is_some() {
-                entry.texture_index = texture_index;
-            }
             let vertex_offset = entry.vertices.len() as u32;
             entry.vertices.extend(prim_vertices);
             entry
@@ -420,7 +448,7 @@ fn traverse_node(
     }
 
     for child in node.children() {
-        traverse_node(&child, world, buffers, grouped, node_order, scene_bounds);
+        traverse_node(&child, world, buffers, grouped, group_order, scene_bounds);
     }
 }
 
@@ -489,5 +517,72 @@ mod tests {
     #[test]
     fn corrupt_glb_returns_err_instead_of_panic() {
         assert!(load_glb_bytes(b"glTF\x02\x00\x00\x00\xff\xff\xff\xffcorrupt").is_err());
+    }
+
+    #[test]
+    fn multi_primitive_node_keeps_textured_and_untextured_materials_separate() {
+        let mut bin = Vec::new();
+        // Triángulo 0 (sin textura)
+        for v in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for f in v {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        // Triángulo 1 (con textura PNG 1x1)
+        for v in [[2.0f32, 0.0, 0.0], [3.0, 0.0, 0.0], [2.0, 1.0, 0.0]] {
+            for f in v {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        // PNG 1x1 blanco RGBA válido (68 bytes)
+        let png_bytes: [u8; 68] = [
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0b, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9c, 0x63, 0xf8, 0x0f, 0x04, 0x00, 0x09, 0xfb, 0x03, 0xfd, 0xfb, 0x5e, 0x6b, 0x2b,
+            0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ];
+        let png_offset = bin.len();
+        let png_len = png_bytes.len();
+        bin.extend_from_slice(&png_bytes);
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+
+        let mut json = format!(
+            r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"name":"cajon_multi","mesh":0}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"material":0,"mode":4}},{{"attributes":{{"POSITION":1}},"material":1,"mode":4}}]}}],"materials":[{{"pbrMetallicRoughness":{{"baseColorFactor":[1,0,0,1]}}}},{{"pbrMetallicRoughness":{{"baseColorTexture":{{"index":0}}}}}}],"textures":[{{"source":0}}],"images":[{{"bufferView":2,"mimeType":"image/png"}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}},{{"bufferView":1,"componentType":5126,"count":3,"type":"VEC3","min":[2,0,0],"max":[3,1,0]}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":36,"target":34962}},{{"buffer":0,"byteOffset":36,"byteLength":36,"target":34962}},{{"buffer":0,"byteOffset":{png_offset},"byteLength":{png_len}}}],"buffers":[{{"byteLength":{}}}]}}"#,
+            bin.len()
+        )
+        .into_bytes();
+        while !json.len().is_multiple_of(4) {
+            json.push(b' ');
+        }
+
+        let total = 12 + 8 + json.len() + 8 + bin.len();
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(b"glTF");
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+        out.extend_from_slice(&json);
+        out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+        out.extend_from_slice(&bin);
+
+        let scene = load_glb_bytes(&out).unwrap();
+        assert_eq!(scene.node_names(), vec!["cajon_multi"]);
+        let untextured = scene
+            .nodes
+            .iter()
+            .filter(|n| n.texture_index.is_none())
+            .count();
+        let textured = scene
+            .nodes
+            .iter()
+            .filter(|n| n.texture_index.is_some())
+            .count();
+        assert_eq!(untextured, 1);
+        assert_eq!(textured, 1);
     }
 }

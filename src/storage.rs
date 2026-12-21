@@ -131,8 +131,10 @@ pub fn validate_glb_bytes(bytes: &[u8]) -> Result<(), StorageError> {
         )));
     }
 
-    gltf::Gltf::from_slice(bytes)
-        .map_err(|err| StorageError::InvalidGlb(format!("Estructura glTF corrupta: {err}")))?;
+    // Validamos carga completa (buffers, imágenes embebidas y presencia de geometría)
+    // para no sobrescribir nunca un archivo válido con un .glb vacío o corrupto.
+    crate::gltf_loader::load_glb_bytes(bytes)
+        .map_err(|err| StorageError::InvalidGlb(err.to_string()))?;
 
     Ok(())
 }
@@ -200,6 +202,37 @@ mod tests {
         let mut bytes = crate::demo_assets::build_demo_shop_glb();
         bytes.truncate(bytes.len() - 8);
         assert!(validate_glb_bytes(&bytes).is_err());
+    }
+
+    #[test]
+    fn rejects_empty_scene_glb_without_overwriting_existing_shop_model() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = DataDir::init(tmp.path()).unwrap();
+        let valid_src = tmp.path().join("valid.glb");
+        std::fs::write(&valid_src, crate::demo_assets::build_demo_shop_glb()).unwrap();
+        data.import_shop_glb(&valid_src).unwrap();
+        let original_bytes = std::fs::read(data.shop_glb_path()).unwrap();
+
+        // GLB 2.0 sintácticamente válido pero sin mallas (solo un nodo Empty/cámara).
+        let mut json =
+            br#"{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"name":"camara"}]}"#
+                .to_vec();
+        while !json.len().is_multiple_of(4) {
+            json.push(b' ');
+        }
+        let total = 12 + 8 + json.len();
+        let mut empty_glb = Vec::with_capacity(total);
+        empty_glb.extend_from_slice(b"glTF");
+        empty_glb.extend_from_slice(&2u32.to_le_bytes());
+        empty_glb.extend_from_slice(&(total as u32).to_le_bytes());
+        empty_glb.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        empty_glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+        empty_glb.extend_from_slice(&json);
+
+        let empty_src = tmp.path().join("empty_scene.glb");
+        std::fs::write(&empty_src, &empty_glb).unwrap();
+        assert!(data.import_shop_glb(&empty_src).is_err());
+        assert_eq!(std::fs::read(data.shop_glb_path()).unwrap(), original_bytes);
     }
 
     #[test]

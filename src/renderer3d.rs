@@ -54,7 +54,7 @@ uniform int u_dimmed;
 out vec4 frag_color;
 
 void main() {
-    vec3 n = normalize(v_normal);
+    vec3 n = dot(v_normal, v_normal) > 1e-8 ? normalize(v_normal) : vec3(0.0, 1.0, 0.0);
     if (!gl_FrontFacing) {
         n = -n;
     }
