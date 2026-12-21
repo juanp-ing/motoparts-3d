@@ -1,0 +1,11 @@
+# Compilación de Rust
+/target/
+
+# Datos locales de ejecución en desarrollo
+/data/
+
+# Archivos temporales de sesiones visuales / editores
+/.superpowers/
+*.swp
+.DS_Store
+Thumbs.db
