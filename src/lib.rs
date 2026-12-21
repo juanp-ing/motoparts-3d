@@ -4,5 +4,6 @@
 //! ejecutar pruebas unitarias e integración rápidas sin necesidad de abrir
 //! una ventana gráfica. El ejecutable `src/main.rs` solo arranca la interfaz.
 
+pub mod db;
 pub mod domain;
 pub mod search;
