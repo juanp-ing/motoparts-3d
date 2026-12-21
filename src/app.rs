@@ -968,6 +968,7 @@ impl MotoPartsApp {
                         let params = ViewportRenderParams {
                             scene_generation: self.state.part_generation,
                             view_proj: self.state.part_camera.view_proj(aspect),
+                            eye_pos: self.state.part_camera.eye_position(),
                             highlighted_node: None,
                             highlight_strength: 0.0,
                             node_offsets: Vec::new(),
@@ -1094,6 +1095,7 @@ impl MotoPartsApp {
                 let params = ViewportRenderParams {
                     scene_generation: self.state.shop_generation,
                     view_proj: self.state.shop_camera.view_proj(aspect),
+                    eye_pos: self.state.shop_camera.eye_position(),
                     highlight_color: [0.98, 0.72, 0.14],
                     highlight_strength: if active_highlight.is_some() { 1.0 } else { 0.0 },
                     dim_non_highlighted: active_highlight.is_some(),

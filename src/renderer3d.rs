@@ -50,6 +50,7 @@ uniform int u_has_tex;
 uniform float u_highlight;
 uniform vec3 u_highlight_color;
 uniform int u_dimmed;
+uniform vec3 u_eye_pos;
 
 out vec4 frag_color;
 
@@ -64,17 +65,25 @@ void main() {
         base *= texture(u_tex, v_uv);
     }
 
-    // Iluminación técnica de tres puntos: buena legibilidad sin luces complejas de Blender.
-    vec3 key_dir = normalize(vec3(0.55, 0.85, 0.65));
-    vec3 fill_dir = normalize(vec3(-0.70, 0.35, -0.45));
-    vec3 rim_dir = normalize(vec3(0.0, 0.45, -0.90));
+    // Iluminación de estudio relativa a la cámara para leer etiquetas frente y reverso por igual.
+    vec3 view_dir = normalize(u_eye_pos - v_world_pos);
+    vec3 world_up = abs(view_dir.y) > 0.92 ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0);
+    vec3 cam_right = normalize(cross(world_up, view_dir));
+    vec3 cam_up = normalize(cross(view_dir, cam_right));
 
-    float key = max(dot(n, key_dir), 0.0) * 0.72;
+    vec3 key_dir = normalize(view_dir * 0.72 + cam_right * 0.42 + cam_up * 0.55);
+    vec3 fill_dir = normalize(view_dir * 0.62 - cam_right * 0.68 + cam_up * 0.25);
+    vec3 rim_dir = normalize(-view_dir * 0.65 + cam_up * 0.76);
+
+    float key = max(dot(n, key_dir), 0.0) * 0.56;
     float fill = max(dot(n, fill_dir), 0.0) * 0.28;
-    float rim = max(dot(n, rim_dir), 0.0) * 0.18;
-    float ambient = 0.28;
+    float rim = max(dot(n, rim_dir), 0.0) * 0.16;
+    float ambient = 0.34;
 
-    vec3 lit = base.rgb * (ambient + key + fill + rim);
+    vec3 half_vec = normalize(key_dir + view_dir);
+    float spec = pow(max(dot(n, half_vec), 0.0), 28.0) * 0.14;
+
+    vec3 lit = base.rgb * (ambient + key + fill + rim) + vec3(spec);
 
     if (u_dimmed == 1) {
         lit *= 0.82;
@@ -92,6 +101,7 @@ void main() {
 pub struct ViewportRenderParams {
     pub scene_generation: u64,
     pub view_proj: Mat4,
+    pub eye_pos: Vec3,
     pub highlighted_node: Option<String>,
     pub highlight_color: [f32; 3],
     pub highlight_strength: f32,
@@ -105,6 +115,7 @@ impl Default for ViewportRenderParams {
         Self {
             scene_generation: 0,
             view_proj: Mat4::IDENTITY,
+            eye_pos: Vec3::new(0.0, 1.0, 3.0),
             highlighted_node: None,
             highlight_color: [1.0, 0.72, 0.15],
             highlight_strength: 0.0,
@@ -141,6 +152,7 @@ struct GlResources {
     u_highlight: Option<glow::UniformLocation>,
     u_highlight_color: Option<glow::UniformLocation>,
     u_dimmed: Option<glow::UniformLocation>,
+    u_eye_pos: Option<glow::UniformLocation>,
     meshes: Vec<GpuMesh>,
     textures: Vec<glow::Texture>,
     fbo: Option<CachedFbo>,
@@ -446,6 +458,7 @@ unsafe fn init_gl_resources(gl: &glow::Context) -> Result<GlResources, String> {
         u_highlight: gl.get_uniform_location(program, "u_highlight"),
         u_highlight_color: gl.get_uniform_location(program, "u_highlight_color"),
         u_dimmed: gl.get_uniform_location(program, "u_dimmed"),
+        u_eye_pos: gl.get_uniform_location(program, "u_eye_pos"),
         program,
         meshes: Vec::new(),
         textures: Vec::new(),
@@ -672,6 +685,12 @@ unsafe fn render_scene_to_fbo(
         params.highlight_color[0],
         params.highlight_color[1],
         params.highlight_color[2],
+    );
+    gl.uniform_3_f32(
+        gpu.u_eye_pos.as_ref(),
+        params.eye_pos.x,
+        params.eye_pos.y,
+        params.eye_pos.z,
     );
     gl.uniform_1_i32(gpu.u_tex.as_ref(), 0);
 
