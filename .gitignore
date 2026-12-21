@@ -1,5 +1,6 @@
 # Compilación de Rust
 /target/
+/dist/
 
 # Datos locales de ejecución en desarrollo
 /data/
