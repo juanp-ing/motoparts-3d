@@ -8,5 +8,6 @@ pub mod db;
 pub mod demo_assets;
 pub mod domain;
 pub mod gltf_loader;
+pub mod picking;
 pub mod search;
 pub mod storage;
