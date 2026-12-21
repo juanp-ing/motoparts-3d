@@ -1918,7 +1918,6 @@ dependencies = [
  "eframe",
  "glam",
  "gltf",
- "image",
  "rfd",
  "rusqlite",
  "tempfile",
