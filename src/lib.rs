@@ -5,3 +5,4 @@
 //! una ventana gráfica. El ejecutable `src/main.rs` solo arranca la interfaz.
 
 pub mod domain;
+pub mod search;
