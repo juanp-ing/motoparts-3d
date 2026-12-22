@@ -240,11 +240,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let data = DataDir::init(tmp.path()).unwrap();
         let src = tmp.path().join("pieza.glb");
-        std::fs::write(
-            &src,
-            crate::demo_assets::build_demo_part_glb(crate::demo_assets::DemoPartKind::BrakePads),
-        )
-        .unwrap();
+        std::fs::write(&src, crate::demo_assets::demo_motul_5100_glb()).unwrap();
 
         let rel = data
             .import_part_glb(7, "Pastillas Freno / Del.", &src)

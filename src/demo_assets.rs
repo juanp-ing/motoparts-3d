@@ -1,19 +1,18 @@
-//! Generador de archivos glTF 2.0 binarios (`.glb`) de demostración.
+//! Generador de la maqueta `.glb` base y semilla inicial del catálogo.
 //!
-//! Permite probar MotoParts 3D desde el primer arranque con una maqueta sencilla
-//! del local (6 cajones `cajon_*`) y 3 repuestos 3D antes de importar los modelos
-//! definitivos hechos en Blender.
+//! Incluye la maqueta sencilla del local (6 cajones `cajon_*`) y el modelo real
+//! en Blender del **Aceite Motul 5100 15W-50 4T (1L)** para el primer arranque.
 
 use crate::db::CatalogDb;
 use crate::domain::PartDraft;
 use crate::storage::{DataDir, StorageError};
 
-/// Tipos de piezas 3D de demostración incluidas en el primer arranque.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DemoPartKind {
-    BrakePads,
-    SparkPlug,
-    SprocketKit,
+/// Modelo `.glb` real del aceite Motul 5100 15W-50 4T (1L) embebido en el ejecutable.
+pub const DEMO_MOTUL_5100_GLB: &[u8] = include_bytes!("../assets/demo/motul_5100_15w50_1l.glb");
+
+/// Devuelve los bytes `.glb` del producto de muestra Motul 5100 15W-50 4T (1L).
+pub fn demo_motul_5100_glb() -> &'static [u8] {
+    DEMO_MOTUL_5100_GLB
 }
 
 /// Construye en memoria una maqueta `.glb` válida con mostrador, 2 estantes y 6 cajones.
@@ -89,96 +88,7 @@ pub fn build_demo_shop_glb() -> Vec<u8> {
     b.finish()
 }
 
-/// Construye en memoria un modelo `.glb` válido para un repuesto de muestra.
-pub fn build_demo_part_glb(kind: DemoPartKind) -> Vec<u8> {
-    let mut b = GlbBuilder::new();
-    match kind {
-        DemoPartKind::BrakePads => {
-            // Dos pastillas de freno metálicas con material de fricción oscuro
-            b.add_box(
-                "placa_izq",
-                [-0.26, 0.0, 0.0],
-                [0.42, 0.52, 0.06],
-                [0.72, 0.75, 0.78, 1.0],
-            );
-            b.add_box(
-                "friccion_izq",
-                [-0.26, 0.02, 0.06],
-                [0.34, 0.38, 0.07],
-                [0.20, 0.21, 0.24, 1.0],
-            );
-            b.add_box(
-                "placa_der",
-                [0.26, 0.0, 0.0],
-                [0.42, 0.52, 0.06],
-                [0.72, 0.75, 0.78, 1.0],
-            );
-            b.add_box(
-                "friccion_der",
-                [0.26, 0.02, 0.06],
-                [0.34, 0.38, 0.07],
-                [0.20, 0.21, 0.24, 1.0],
-            );
-        }
-        DemoPartKind::SparkPlug => {
-            // Bujía estilizada: terminal, aislante cerámico, hexágono y rosca
-            b.add_box(
-                "terminal",
-                [0.0, 0.56, 0.0],
-                [0.10, 0.14, 0.10],
-                [0.82, 0.68, 0.30, 1.0],
-            );
-            b.add_box(
-                "aislante",
-                [0.0, 0.24, 0.0],
-                [0.18, 0.50, 0.18],
-                [0.92, 0.93, 0.95, 1.0],
-            );
-            b.add_box(
-                "hexagono",
-                [0.0, -0.09, 0.0],
-                [0.30, 0.16, 0.30],
-                [0.62, 0.65, 0.70, 1.0],
-            );
-            b.add_box(
-                "rosca",
-                [0.0, -0.34, 0.0],
-                [0.16, 0.34, 0.16],
-                [0.42, 0.45, 0.49, 1.0],
-            );
-        }
-        DemoPartKind::SprocketKit => {
-            // Catalina (aro + rayos) y piñón delantero
-            b.add_box(
-                "catalina_base",
-                [-0.18, 0.0, 0.0],
-                [0.72, 0.72, 0.08],
-                [0.54, 0.58, 0.63, 1.0],
-            );
-            b.add_box(
-                "catalina_centro",
-                [-0.18, 0.0, 0.01],
-                [0.30, 0.30, 0.10],
-                [0.24, 0.26, 0.30, 1.0],
-            );
-            b.add_box(
-                "pinon_ataque",
-                [0.48, -0.10, 0.02],
-                [0.32, 0.32, 0.09],
-                [0.76, 0.58, 0.28, 1.0],
-            );
-            b.add_box(
-                "cadena_bloque",
-                [0.16, -0.38, 0.02],
-                [0.68, 0.12, 0.10],
-                [0.28, 0.30, 0.34, 1.0],
-            );
-        }
-    }
-    b.finish()
-}
-
-/// Puebla la carpeta `data/` y SQLite con activos de muestra únicamente en el primer arranque.
+/// Puebla la carpeta `data/` y SQLite con la maqueta base y el Motul 5100 únicamente en el primer arranque.
 pub fn ensure_demo_seed(data_dir: &DataDir, db: &CatalogDb) -> Result<bool, StorageError> {
     if db.get_meta("demo_seeded")?.is_some()
         || !db.list_parts()?.is_empty()
@@ -204,97 +114,33 @@ pub fn ensure_demo_seed(data_dir: &DataDir, db: &CatalogDb) -> Result<bool, Stor
     ];
     db.sync_drawers_from_nodes(&demo_nodes)?;
 
-    let pads = db.insert_part(PartDraft {
-        name: "Pastillas de freno delanteras".into(),
-        brand_ref: "Cassarella PF-102".into(),
-        price: 28_000,
-        original_moto: "Boxer CT 100".into(),
-        compatible_motos: vec!["Platino 100".into(), "Discover 100".into()],
-        drawer_node: Some("cajon_estante1_b2".into()),
-        model_rel_path: None,
-    })?;
-    let pads_rel = data_dir.write_part_glb_bytes(
-        pads.id,
-        &pads.name,
-        &build_demo_part_glb(DemoPartKind::BrakePads),
-    )?;
-    db.update_part(
-        pads.id,
-        PartDraft {
-            name: pads.name,
-            brand_ref: pads.brand_ref,
-            price: pads.price,
-            original_moto: pads.original_moto,
-            compatible_motos: pads.compatible_motos,
-            drawer_node: pads.drawer_node,
-            model_rel_path: Some(pads_rel),
-        },
-    )?;
-
-    let plug = db.insert_part(PartDraft {
-        name: "Bujía estándar".into(),
-        brand_ref: "NGK C7HSA".into(),
-        price: 12_500,
-        original_moto: "AKT NKD 125".into(),
-        compatible_motos: vec!["Boxer CT 100".into(), "Eco Deluxe 100".into()],
+    let motul = db.insert_part(PartDraft {
+        name: "Aceite Motul 5100 15W-50 4T (1L)".into(),
+        brand_ref: "Motul 5100 15W-50 4T".into(),
+        price: 48_000,
+        original_moto: "Pulsar NS 200".into(),
+        compatible_motos: vec![
+            "Boxer CT 100".into(),
+            "AKT NKD 125".into(),
+            "Yamaha FZ 2.0".into(),
+            "Dominar 400".into(),
+        ],
         drawer_node: Some("cajon_estante1_a1".into()),
         model_rel_path: None,
     })?;
-    let plug_rel = data_dir.write_part_glb_bytes(
-        plug.id,
-        &plug.name,
-        &build_demo_part_glb(DemoPartKind::SparkPlug),
-    )?;
+    let motul_rel = data_dir.write_part_glb_bytes(motul.id, &motul.name, DEMO_MOTUL_5100_GLB)?;
     db.update_part(
-        plug.id,
+        motul.id,
         PartDraft {
-            name: plug.name,
-            brand_ref: plug.brand_ref,
-            price: plug.price,
-            original_moto: plug.original_moto,
-            compatible_motos: plug.compatible_motos,
-            drawer_node: plug.drawer_node,
-            model_rel_path: Some(plug_rel),
+            name: motul.name,
+            brand_ref: motul.brand_ref,
+            price: motul.price,
+            original_moto: motul.original_moto,
+            compatible_motos: motul.compatible_motos,
+            drawer_node: motul.drawer_node,
+            model_rel_path: Some(motul_rel),
         },
     )?;
-
-    let kit = db.insert_part(PartDraft {
-        name: "Kit de arrastre reforzado".into(),
-        brand_ref: "Riffel 428H".into(),
-        price: 68_000,
-        original_moto: "Platino 100".into(),
-        compatible_motos: vec!["Boxer CT 100".into()],
-        drawer_node: Some("cajon_estante2_b1".into()),
-        model_rel_path: None,
-    })?;
-    let kit_rel = data_dir.write_part_glb_bytes(
-        kit.id,
-        &kit.name,
-        &build_demo_part_glb(DemoPartKind::SprocketKit),
-    )?;
-    db.update_part(
-        kit.id,
-        PartDraft {
-            name: kit.name,
-            brand_ref: kit.brand_ref,
-            price: kit.price,
-            original_moto: kit.original_moto,
-            compatible_motos: kit.compatible_motos,
-            drawer_node: kit.drawer_node,
-            model_rel_path: Some(kit_rel),
-        },
-    )?;
-
-    // Cuarto repuesto sin modelo 3D aún para demostrar flujo de registro rápido.
-    db.insert_part(PartDraft {
-        name: "Guaya de acelerador".into(),
-        brand_ref: "GA-125".into(),
-        price: 15_000,
-        original_moto: "Pulsar NS 200".into(),
-        compatible_motos: vec!["Pulsar RS 200".into()],
-        drawer_node: Some("cajon_estante1_a2".into()),
-        model_rel_path: None,
-    })?;
 
     db.set_meta("demo_seeded", "1")?;
     Ok(true)
@@ -552,12 +398,11 @@ mod tests {
         assert!(data.shop_glb_path().exists());
 
         let parts = db.list_parts().unwrap();
-        assert!(parts.len() >= 3);
-        for part in &parts {
-            if let Some(rel) = &part.model_rel_path {
-                assert!(data.resolve_rel_path(rel).exists());
-            }
-        }
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].name, "Aceite Motul 5100 15W-50 4T (1L)");
+        let rel = parts[0].model_rel_path.as_ref().unwrap();
+        assert!(data.resolve_rel_path(rel).exists());
+
         let drawers = db.list_drawers().unwrap();
         let enabled_count = drawers.iter().filter(|d| d.is_enabled).count();
         assert_eq!(enabled_count, 6);
@@ -567,13 +412,6 @@ mod tests {
     fn demo_glbs_pass_gltf_parser_validation() {
         let shop = build_demo_shop_glb();
         crate::storage::validate_glb_bytes(&shop).unwrap();
-        for kind in [
-            DemoPartKind::BrakePads,
-            DemoPartKind::SparkPlug,
-            DemoPartKind::SprocketKit,
-        ] {
-            let part_bytes = build_demo_part_glb(kind);
-            crate::storage::validate_glb_bytes(&part_bytes).unwrap();
-        }
+        crate::storage::validate_glb_bytes(demo_motul_5100_glb()).unwrap();
     }
 }

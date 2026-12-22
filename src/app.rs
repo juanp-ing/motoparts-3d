@@ -644,7 +644,7 @@ impl MotoPartsApp {
                     let mut query = self.state.search_query.clone();
                     let edit = egui::TextEdit::singleline(&mut query)
                         .id_salt("counter_search_box")
-                        .hint_text("Pieza, referencia o moto (ej: pastilla boxer, PF-102)")
+                        .hint_text("Pieza, referencia o moto (ej: aceite motul, pulsar)")
                         .desired_width((ui.available_width() - 250.0).max(200.0))
                         .font(egui::FontId::proportional(16.0));
                     let resp = ui.add(edit);
@@ -1447,7 +1447,7 @@ mod tests {
     fn app_state_auto_selects_first_search_hit_and_quick_edits_price() {
         let tmp = tempfile::tempdir().unwrap();
         let mut state = AppState::boot(tmp.path()).unwrap();
-        state.set_search_query("pastilla");
+        state.set_search_query("motul");
         let first_id = state.selected_part().unwrap().id;
 
         state.begin_quick_price_edit();
@@ -1524,7 +1524,21 @@ mod tests {
         state.arm_delete_selected();
         assert!(state.is_delete_armed_for_selected());
 
-        let other_id = state.parts.iter().find(|p| p.id != first_id).unwrap().id;
+        let other_id = state
+            .db
+            .insert_part(PartDraft {
+                name: "Repuesto de prueba".into(),
+                brand_ref: "TEST-01".into(),
+                price: 15_000,
+                original_moto: "AKT NKD 125".into(),
+                compatible_motos: vec![],
+                drawer_node: Some("cajon_estante1_a2".into()),
+                model_rel_path: None,
+            })
+            .unwrap()
+            .id;
+        state.reload_catalog(false).unwrap();
+        assert_ne!(other_id, first_id);
         state.select_part(Some(other_id));
         assert!(!state.is_delete_armed_for_selected());
     }
