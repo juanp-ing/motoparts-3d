@@ -1,0 +1,24 @@
+[package]
+name = "motoparts-3d"
+version = "0.1.0"
+edition = "2021"
+authors = ["Juan Pablo Puentes Candanoza <juanpuentes.pc@academia.umb.edu.co>"]
+description = "Buscador nativo de repuestos de motos con visores 3D (.glb) en OpenGL 3.3 y SQLite"
+license-file = "LICENSE"
+publish = false
+
+[dependencies]
+eframe = "0.31"
+glam = "0.29"
+gltf = "1.4"
+rfd = "0.15"
+rusqlite = { version = "0.32", features = ["bundled"] }
+thiserror = "2.0"
+
+[dev-dependencies]
+tempfile = "3.14"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
